@@ -85,6 +85,11 @@ static inline uint8_t reg_access(const uint8_t flag, const uint8_t addr) {
 #define PINNACLE_ERA_RETRY_COUNT 20
 #define PINNACLE_ERA_POLL_MS 10
 
+#define PINNACLE_MAX_PACKETS_PER_WORK 16
+#define PINNACLE_ERROR_RETRY_MS 20
+#define PINNACLE_WORKQ_PRIORITY K_PRIO_PREEMPT(10)
+#define PINNACLE_WORKQ_STACK_SIZE 1024
+
 #define X_MAX 2048 // exclusive, actual max report 2047
 #define Y_MAX 1536 // exclusive, actual max report 1535
 
@@ -183,6 +188,9 @@ struct pinnacle_zfilter_config {
 
   uint16_t x_div;
   uint16_t y_div;
+
+  k_thread_stack_t *work_q_stack;
+  size_t work_q_stack_size;
 };
 
 struct axis {
@@ -193,8 +201,10 @@ struct axis {
 struct pinnacle_zfilter_data {
   struct device *device;
   struct gpio_callback gpio_callback;
-  struct k_work callback_work;
+  struct k_work_delayable callback_work;
+  struct k_work_q work_q;
   bool was_invalid;
+  bool bus_error;
 
   struct axis x;
   struct axis y;
@@ -207,10 +217,15 @@ static int pinnacle_spi_read(const struct device *device, const uint8_t addr,
   const struct pinnacle_zfilter_config *config = device->config;
 
   // send data:
-  // READ addr, AUTO_INCREMENT...
+  // READ addr, AUTO_INCREMENT..., FILLER
+  // The final filler byte is required by the Pinnacle SPI protocol to
+  // terminate the transfer and avoid leaving the auto-increment state active
+  // for the next transaction.
   uint8_t send_bytes[len + 3];
   send_bytes[0] = reg_access(PINNACLE_READ, addr);
-  memset(&send_bytes[1], PINNACLE_AUTO_INCREMENT, len + 2);
+  memset(&send_bytes[1],
+         (len == 1) ? PINNACLE_FILLER_BYTE : PINNACLE_AUTO_INCREMENT, len + 1);
+  send_bytes[len + 2] = PINNACLE_FILLER_BYTE;
   const struct spi_buf send_buf[1] = {{
       .buf = send_bytes,
       .len = len + 3,
@@ -404,7 +419,9 @@ static inline int16_t axis_div(int16_t min, int16_t init, int16_t div,
   return (init - min) / div + (value - init) / div;
 }
 
-static void pinnacle_zfilter_fetch_and_report(const struct device *device) {
+// Returns 1 if a packet was processed, 0 if there is no data pending, and a
+// negative errno if the bus transaction failed.
+static int pinnacle_zfilter_fetch_and_report(const struct device *device) {
   const struct pinnacle_zfilter_config *config = device->config;
   struct pinnacle_zfilter_data *data = device->data;
   uint8_t packet[4];
@@ -413,22 +430,44 @@ static void pinnacle_zfilter_fetch_and_report(const struct device *device) {
   uint8_t status;
   return_code = config->bus.read(device, PINNACLE_REG_STATUS1, &status, 1);
   if (return_code < 0) {
-    LOG_ERR("failed to read status (%d)", return_code);
-    return;
+    if (!data->bus_error) {
+      data->bus_error = true;
+      LOG_ERR("failed to read status (%d)", return_code);
+    }
+    return return_code;
   }
-  if (status == 0xFF || !(status & PINNACLE_STATUS1_SW_DR)) {
-    return;
+  if (status == 0xFF) {
+    if (!data->bus_error) {
+      data->bus_error = true;
+      LOG_ERR("invalid status 0xff");
+    }
+    return -EIO;
+  }
+  data->bus_error = false;
+  if (!(status & PINNACLE_STATUS1_SW_DR)) {
+    return 0;
   }
 
   return_code = config->bus.read(device, PINNACLE_REG_PACKET_BYTE2, packet, 4);
   if (return_code < 0) {
-    LOG_ERR("failed to read packet (%d)", return_code);
-    return;
+    if (!data->bus_error) {
+      data->bus_error = true;
+      LOG_ERR("failed to read packet (%d)", return_code);
+    }
+    // Try to clear SW_DR so that the next report can generate another edge
+    // interrupt. If this also fails, the work handler will retry later.
+    (void)pinnacle_clear_status(device);
+    return return_code;
   }
 
   return_code = pinnacle_clear_status(device);
   if (return_code < 0) {
-    LOG_ERR("failed to clear status (%d)", return_code);
+    if (!data->bus_error) {
+      data->bus_error = true;
+      LOG_ERR("failed to clear status (%d)", return_code);
+    }
+    // Keep processing the already fetched packet; the work handler will retry
+    // the status clear so the data-ready line cannot stay stuck active.
   }
 
   struct abs_touch touch = packet_to_abs_touch(packet);
@@ -440,21 +479,25 @@ static void pinnacle_zfilter_fetch_and_report(const struct device *device) {
       data->x.prev = (touch.x - config->clamp_x_min) / config->x_div;
       data->y.init_raw = touch.y;
       data->y.prev = (touch.y - config->clamp_y_min) / config->y_div;
-      input_report_rel(device, INPUT_REL_X, 0, false, K_FOREVER);
-      input_report_rel(device, INPUT_REL_Y, 0, false, K_FOREVER);
+      (void)input_report_rel(device, INPUT_REL_X, 0, false, K_NO_WAIT);
+      (void)input_report_rel(device, INPUT_REL_Y, 0, false, K_NO_WAIT);
     } else {
       int16_t x_now = axis_div(config->clamp_x_min, data->x.init_raw,
                                config->x_div, touch.x);
       int16_t y_now = axis_div(config->clamp_y_min, data->y.init_raw,
                                config->y_div, touch.y);
-      input_report_rel(device, INPUT_REL_X, x_now - data->x.prev, false,
-                       K_FOREVER);
-      input_report_rel(device, INPUT_REL_Y, y_now - data->y.prev, false,
-                       K_FOREVER);
+      if (input_report_rel(device, INPUT_REL_X, x_now - data->x.prev, false,
+                           K_NO_WAIT) < 0) {
+        return return_code < 0 ? return_code : 1;
+      }
       data->x.prev = x_now;
+      if (input_report_rel(device, INPUT_REL_Y, y_now - data->y.prev, false,
+                           K_NO_WAIT) < 0) {
+        return return_code < 0 ? return_code : 1;
+      }
       data->y.prev = y_now;
     }
-    input_report_abs(device, INPUT_ABS_Z, touch.z, true, K_FOREVER);
+    (void)input_report_abs(device, INPUT_ABS_Z, touch.z, true, K_NO_WAIT);
     data->was_invalid = false;
   } else {
     if (data->was_invalid) {
@@ -463,18 +506,37 @@ static void pinnacle_zfilter_fetch_and_report(const struct device *device) {
       // (0, 0, 0) to indicate that the finger is lifted, set `was_invalid` to
       // `true` so that this report does not get sent multiple times.
       data->was_invalid = true;
-      input_report_rel(device, INPUT_REL_X, 0, false, K_FOREVER);
-      input_report_rel(device, INPUT_REL_Y, 0, false, K_FOREVER);
-      input_report_abs(device, INPUT_ABS_Z, 0, true, K_FOREVER);
+      (void)input_report_rel(device, INPUT_REL_X, 0, false, K_NO_WAIT);
+      (void)input_report_rel(device, INPUT_REL_Y, 0, false, K_NO_WAIT);
+      (void)input_report_abs(device, INPUT_ABS_Z, 0, true, K_NO_WAIT);
     }
   }
+
+  return return_code < 0 ? return_code : 1;
 }
 
 static void pinnacle_zfilter_work_handler(struct k_work *work) {
+  struct k_work_delayable *dwork =
+      CONTAINER_OF(work, struct k_work_delayable, work);
   struct pinnacle_zfilter_data *data =
-      CONTAINER_OF(work, struct pinnacle_zfilter_data, callback_work);
+      CONTAINER_OF(dwork, struct pinnacle_zfilter_data, callback_work);
 
-  pinnacle_zfilter_fetch_and_report(data->device);
+  int return_code = 0;
+  for (int i = 0; i < PINNACLE_MAX_PACKETS_PER_WORK; i++) {
+    return_code = pinnacle_zfilter_fetch_and_report(data->device);
+    if (return_code <= 0) {
+      break;
+    }
+  }
+
+  if (return_code < 0) {
+    k_work_reschedule_for_queue(&data->work_q, &data->callback_work,
+                                K_MSEC(PINNACLE_ERROR_RETRY_MS));
+  } else if (return_code > 0) {
+    // More packets may still be pending. Yield to let other work run, then
+    // drain them instead of relying on a new edge interrupt.
+    k_work_reschedule_for_queue(&data->work_q, &data->callback_work, K_NO_WAIT);
+  }
 }
 
 static void pinnacle_zfilter_gpio_callback(const struct device *device,
@@ -483,7 +545,7 @@ static void pinnacle_zfilter_gpio_callback(const struct device *device,
   struct pinnacle_zfilter_data *data =
       CONTAINER_OF(gpio_callback, struct pinnacle_zfilter_data, gpio_callback);
 
-  k_work_submit(&data->callback_work);
+  k_work_reschedule_for_queue(&data->work_q, &data->callback_work, K_NO_WAIT);
 }
 
 static inline uint8_t pinnacle_construct_feed_config1(const bool invert_x,
@@ -584,7 +646,7 @@ static int pinnacle_init_gpio_callback(const struct device *device) {
   const struct gpio_dt_spec *gpio = &config->data_ready_gpios;
 
   data->device = (struct device *)device;
-  k_work_init(&data->callback_work, pinnacle_zfilter_work_handler);
+  k_work_init_delayable(&data->callback_work, pinnacle_zfilter_work_handler);
   int return_code;
 
   if (!gpio_is_ready_dt(gpio)) {
@@ -608,6 +670,14 @@ static int pinnacle_init_gpio_callback(const struct device *device) {
     return return_code;
   }
 
+  static const struct k_work_queue_config queue_config = {
+      .name = "pinnacle_zfilter",
+  };
+  k_work_queue_init(&data->work_q);
+  k_work_queue_start(&data->work_q, config->work_q_stack,
+                     config->work_q_stack_size, PINNACLE_WORKQ_PRIORITY,
+                     &queue_config);
+
   return_code = gpio_pin_interrupt_configure_dt(gpio, GPIO_INT_EDGE_TO_ACTIVE);
   if (return_code < 0) {
     LOG_ERR("failed to configure interrupt for %s(pin %d)", gpio->port->name,
@@ -625,6 +695,7 @@ static int pinnacle_zfilter_init(const struct device *device) {
   uint8_t firmware_info[2];
 
   data->was_invalid = true;
+  data->bus_error = false;
 
   return_code =
       config->bus.read(device, PINNACLE_REG_FIRMWARE_ID, firmware_info, 2);
@@ -712,11 +783,21 @@ static int pinnacle_zfilter_init(const struct device *device) {
     return return_code;
   }
 
-  return pinnacle_init_gpio_callback(device);
+  return_code = pinnacle_init_gpio_callback(device);
+  if (return_code < 0) {
+    return return_code;
+  }
+
+  // Consume any packet that was already pending before interrupts were
+  // enabled.
+  k_work_reschedule_for_queue(&data->work_q, &data->callback_work, K_NO_WAIT);
+  return 0;
 }
 
 // clang-format off
 #define PINNACLE_ZFILTER_INST(n)                                               \
+  K_THREAD_STACK_DEFINE(pinnacle_zfilter_workq_stack_##n,                     \
+                        PINNACLE_WORKQ_STACK_SIZE);                            \
   static struct pinnacle_zfilter_data pinnacle_zfilter_data_##n;               \
   static struct pinnacle_zfilter_config pinnacle_zfilter_config_##n = {        \
       COND_CODE_1(DT_INST_ON_BUS(n, i2c),                                      \
@@ -743,6 +824,9 @@ static int pinnacle_zfilter_init(const struct device *device) {
       .clamp_y_max = DT_INST_PROP(n, clamp_y_max),                             \
       .x_div = DT_INST_PROP(n, x_div),                                         \
       .y_div = DT_INST_PROP(n, y_div),                                         \
+      .work_q_stack = pinnacle_zfilter_workq_stack_##n,                        \
+      .work_q_stack_size =                                                     \
+          K_THREAD_STACK_SIZEOF(pinnacle_zfilter_workq_stack_##n),             \
   };                                                                           \
   DEVICE_DT_INST_DEFINE(                                                       \
       n, pinnacle_zfilter_init, NULL, &pinnacle_zfilter_data_##n,              \
