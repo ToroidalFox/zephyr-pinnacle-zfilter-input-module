@@ -29,6 +29,7 @@ static inline uint8_t reg_access(const uint8_t flag, const uint8_t addr) {
 #define PINNACLE_REG_FEED_CONFIG2 0x05
 // RESERVED 0x06
 #define PINNACLE_REG_CAL_CONFIG1 0x07
+#define PINNACLE_CAL_CONFIG1_CALIBRATE BIT(0)
 #define PINNACLE_REG_Z_IDLE 0x0A
 #define PINNACLE_REG_PACKET_BYTE0 0x12
 #define PINNACLE_REG_PACKET_BYTE1 0x13
@@ -82,11 +83,17 @@ static inline uint8_t reg_access(const uint8_t flag, const uint8_t addr) {
 // #define PINNACLE_ERA_CONTROL_WRITE_AUTO_INCREMENT BIT(3)
 #define PINNACLE_ERA_CONTROL_COMPLETE 0x00
 
-#define PINNACLE_CALIBRATION_RETRY_COUNT 20
+#define PINNACLE_CALIBRATION_TIMEOUT_MS 300
 #define PINNACLE_CALIBRATION_POLL_MS 10
+#define PINNACLE_CALIBRATION_RETRY_COUNT \
+  (PINNACLE_CALIBRATION_TIMEOUT_MS / PINNACLE_CALIBRATION_POLL_MS)
 
 #define PINNACLE_ERA_RETRY_COUNT 20
 #define PINNACLE_ERA_POLL_MS 10
+
+#define PINNACLE_RESET_DELAY_MS 30
+#define PINNACLE_STATUS_CLEAR_DELAY_US 50
+#define PINNACLE_INIT_RETRY_DELAY_MS 100
 
 #define PINNACLE_MAX_PACKETS_PER_WORK 16
 #define PINNACLE_ERROR_RETRY_MS 20
@@ -293,19 +300,78 @@ static inline int pinnacle_clear_status(const struct device *device) {
   return config->bus.write(device, PINNACLE_REG_STATUS1, 0);
 }
 
-static int pinnacle_wait_for_calibration(const struct device *device) {
+static int pinnacle_clear_status_sync(const struct device *device) {
   const struct pinnacle_zfilter_config *config = device->config;
+  int return_code = pinnacle_clear_status(device);
+  if (return_code < 0) {
+    return return_code;
+  }
+  k_usleep(PINNACLE_STATUS_CLEAR_DELAY_US);
+
+  uint8_t status;
+  return_code = config->bus.read(device, PINNACLE_REG_STATUS1, &status, 1);
+  if (return_code < 0) {
+    return return_code;
+  }
+  if (status == 0xFF || (status & PINNACLE_STATUS1_SW_CC)) {
+    return -EIO;
+  }
+  return 0;
+}
+
+static int pinnacle_write_verified(const struct device *device,
+                                   const uint8_t reg, const uint8_t value) {
+  const struct pinnacle_zfilter_config *config = device->config;
+  int return_code = config->bus.write(device, reg, value);
+  if (return_code < 0) {
+    return return_code;
+  }
+
+  uint8_t readback;
+  return_code = config->bus.read(device, reg, &readback, 1);
+  if (return_code < 0) {
+    return return_code;
+  }
+  if (readback != value) {
+    return -EIO;
+  }
+  return 0;
+}
+
+static int pinnacle_wait_for_calibration(const struct device *device,
+                                         const bool forced) {
+  const struct pinnacle_zfilter_config *config = device->config;
+  int last_error = 0;
 
   for (int i = 0; i < PINNACLE_CALIBRATION_RETRY_COUNT; i++) {
     uint8_t status;
-    if (config->bus.read(device, PINNACLE_REG_STATUS1, &status, 1) == 0 &&
-        (status & PINNACLE_STATUS1_SW_CC)) {
-      return 0;
+    int return_code =
+        config->bus.read(device, PINNACLE_REG_STATUS1, &status, 1);
+    if (return_code < 0) {
+      last_error = return_code;
+      k_msleep(PINNACLE_CALIBRATION_POLL_MS);
+      continue;
+    }
+    last_error = 0;
+    if (status != 0xFF && (status & PINNACLE_STATUS1_SW_CC)) {
+      if (!forced) {
+        return 0;
+      }
+      uint8_t cal_config;
+      return_code =
+          config->bus.read(device, PINNACLE_REG_CAL_CONFIG1, &cal_config, 1);
+      if (return_code < 0) {
+        last_error = return_code;
+      } else if (cal_config == 0xFF) {
+        last_error = -EIO;
+      } else if (!(cal_config & PINNACLE_CAL_CONFIG1_CALIBRATE)) {
+        return 0;
+      }
     }
     k_msleep(PINNACLE_CALIBRATION_POLL_MS);
   }
 
-  return -EIO;
+  return last_error < 0 ? last_error : -ETIMEDOUT;
 }
 
 static int pinnacle_era_read(const struct device *device, const uint16_t addr,
@@ -339,7 +405,6 @@ static int pinnacle_era_read(const struct device *device, const uint16_t addr,
     k_msleep(PINNACLE_ERA_POLL_MS);
   }
   if (retry == PINNACLE_ERA_RETRY_COUNT) {
-    LOG_ERR("ERA operation timed out (control 0x%02x)", control_code);
     return -ETIMEDOUT;
   }
 
@@ -347,11 +412,7 @@ static int pinnacle_era_read(const struct device *device, const uint16_t addr,
   if (return_code < 0)
     return return_code;
 
-  return_code = pinnacle_clear_status(device);
-  if (return_code < 0) {
-    LOG_ERR("failed to clear status (%d)", return_code);
-  }
-  return return_code;
+  return pinnacle_clear_status_sync(device);
 }
 
 static int pinnacle_era_write(const struct device *device, const uint16_t addr,
@@ -388,15 +449,20 @@ static int pinnacle_era_write(const struct device *device, const uint16_t addr,
     k_msleep(PINNACLE_ERA_POLL_MS);
   }
   if (retry >= PINNACLE_ERA_RETRY_COUNT) {
-    LOG_ERR("ERA operation timed out (control 0x%02x)", control_code);
     return -ETIMEDOUT;
   }
 
-  return_code = pinnacle_clear_status(device);
+  return pinnacle_clear_status_sync(device);
+}
+
+static int pinnacle_era_write_read(const struct device *device,
+                                   const uint16_t addr, const uint8_t value,
+                                   uint8_t *readback) {
+  int return_code = pinnacle_era_write(device, addr, value);
   if (return_code < 0) {
-    LOG_ERR("failed to clear status (%d)", return_code);
+    return return_code;
   }
-  return return_code;
+  return pinnacle_era_read(device, addr, readback);
 }
 
 // @param packet 4 byte buffer that contains packet
@@ -425,8 +491,8 @@ static inline int16_t axis_div(int16_t min, int16_t init, int16_t div,
   return (init - min) / div + (value - init) / div;
 }
 
-// Returns 1 if a packet was processed, 0 if there is no data pending, and a
-// negative errno if the bus transaction failed.
+// Returns 1 if more status work may be pending, 0 if there is no data pending,
+// and a negative errno if the bus transaction failed.
 static int pinnacle_zfilter_fetch_and_report(const struct device *device) {
   const struct pinnacle_zfilter_config *config = device->config;
   struct pinnacle_zfilter_data *data = device->data;
@@ -449,10 +515,24 @@ static int pinnacle_zfilter_fetch_and_report(const struct device *device) {
     }
     return -EIO;
   }
-  data->bus_error = false;
   if (!(status & PINNACLE_STATUS1_SW_DR)) {
+    if (status & PINNACLE_STATUS1_SW_CC) {
+      // SW_CC alone holds HW_DR high, so clear it for the next IRQ edge.
+      return_code = pinnacle_clear_status_sync(device);
+      if (return_code < 0) {
+        if (!data->bus_error) {
+          data->bus_error = true;
+          LOG_ERR("failed to clear SW_CC (%d)", return_code);
+        }
+        return return_code;
+      }
+      data->bus_error = false;
+      return 1;
+    }
+    data->bus_error = false;
     return 0;
   }
+  data->bus_error = false;
 
   return_code = config->bus.read(device, PINNACLE_REG_PACKET_BYTE2, packet, 4);
   if (return_code < 0) {
@@ -588,6 +668,10 @@ static int pinnacle_set_sensitivity(const struct device *device) {
     LOG_ERR("failed to read ADC sensitivity (%d)", return_code);
     return return_code;
   }
+  if (value == 0xFF) {
+    LOG_ERR("invalid ADC sensitivity 0xff");
+    return -EIO;
+  }
 
   value &= 0b00111111;
   switch (config->sensitivity) {
@@ -605,94 +689,88 @@ static int pinnacle_set_sensitivity(const struct device *device) {
     break;
   }
 
-  return_code = pinnacle_era_write(device, PINNACLE_ERA_REG_CONFIG, value);
+  uint8_t readback;
+  return_code =
+      pinnacle_era_write_read(device, PINNACLE_ERA_REG_CONFIG, value,
+                              &readback);
   if (return_code < 0) {
-    LOG_ERR("failed to write ADC sensitivity (%d)", return_code);
+    LOG_ERR("failed to update ADC sensitivity (%d)", return_code);
     return return_code;
   }
-
-  return_code = pinnacle_clear_status(device);
-  if (return_code < 0) {
-    LOG_ERR("failed to clear status (%d)", return_code);
+  if (readback != value) {
+    LOG_ERR("ADC sensitivity readback 0x%02x, expected 0x%02x", readback,
+            value);
+    return -EIO;
   }
-  return return_code;
+  return 0;
+}
+
+static int pinnacle_tune_axis(const struct device *device, const uint16_t addr,
+                              const uint8_t value, const char *axis) {
+  uint8_t readback;
+  int return_code =
+      pinnacle_era_write_read(device, addr, value, &readback);
+  if (return_code < 0) {
+    LOG_ERR("failed to update %s WideZMin (%d)", axis, return_code);
+    return return_code;
+  }
+  if (readback == 0xFF && value != 0xFF) {
+    LOG_ERR("invalid %s WideZMin 0xff", axis);
+    return -EIO;
+  }
+  if (readback != value) {
+    LOG_WRN("%s WideZMin readback 0x%02x, expected 0x%02x", axis, readback,
+            value);
+  }
+  return 0;
 }
 
 static int pinnacle_tune_edge_sensitivity(const struct device *device) {
   const struct pinnacle_zfilter_config *config = device->config;
-  int return_code;
-  uint8_t value;
 
-  return_code = pinnacle_era_write(device, PINNACLE_ERA_REG_X_AXIS_WIDE_Z_MIN,
-                                   config->x_axis_z_min);
+  int return_code =
+      pinnacle_tune_axis(device, PINNACLE_ERA_REG_X_AXIS_WIDE_Z_MIN,
+                         config->x_axis_z_min, "X-axis");
   if (return_code < 0) {
-    LOG_WRN("failed to write X-axis WideZMin (%d)", return_code);
     return return_code;
   }
-
-  return_code =
-      pinnacle_era_read(device, PINNACLE_ERA_REG_X_AXIS_WIDE_Z_MIN, &value);
-  if (return_code < 0) {
-    LOG_WRN("failed to read X-axis WideZMin (%d)", return_code);
-    return return_code;
-  }
-  if (value != config->x_axis_z_min) {
-    LOG_WRN("X-axis WideZMin read back 0x%02x, expected 0x%02x", value,
-            config->x_axis_z_min);
-  }
-
-  return_code = pinnacle_era_write(device, PINNACLE_ERA_REG_Y_AXIS_WIDE_Z_MIN,
-                                   config->y_axis_z_min);
-  if (return_code < 0) {
-    LOG_WRN("failed to write Y-axis WideZMin (%d)", return_code);
-    return return_code;
-  }
-
-  return_code =
-      pinnacle_era_read(device, PINNACLE_ERA_REG_Y_AXIS_WIDE_Z_MIN, &value);
-  if (return_code < 0) {
-    LOG_WRN("failed to read Y-axis WideZMin (%d)", return_code);
-    return return_code;
-  }
-  if (value != config->y_axis_z_min) {
-    LOG_WRN("Y-axis WideZMin read back 0x%02x, expected 0x%02x", value,
-            config->y_axis_z_min);
-  }
-
-  return 0;
+  return pinnacle_tune_axis(device, PINNACLE_ERA_REG_Y_AXIS_WIDE_Z_MIN,
+                            config->y_axis_z_min, "Y-axis");
 }
 
 static int pinnacle_recalibrate(const struct device *device) {
   const struct pinnacle_zfilter_config *config = device->config;
   int return_code;
   uint8_t value;
+
+  // Clear stale reset/ERA SW_CC so forced calibration sees a fresh one.
+  return_code = pinnacle_clear_status_sync(device);
+  if (return_code < 0) {
+    LOG_ERR("failed to clear stale status before recalibration (%d)",
+            return_code);
+    return return_code;
+  }
+
   return_code = config->bus.read(device, PINNACLE_REG_CAL_CONFIG1, &value, 1);
   if (return_code < 0) {
     LOG_ERR("failed to read CalConfig1 (%d)", return_code);
     return return_code;
   }
-  value |= 0x01;
+  if (value == 0xFF) {
+    LOG_ERR("invalid CalConfig1 0xff");
+    return -EIO;
+  }
+  value |= PINNACLE_CAL_CONFIG1_CALIBRATE;
   return_code = config->bus.write(device, PINNACLE_REG_CAL_CONFIG1, value);
   if (return_code < 0) {
     LOG_ERR("failed to write CalConfig1 (%d)", return_code);
     return return_code;
   }
 
-  int retry;
-  for (retry = 0; retry < PINNACLE_CALIBRATION_RETRY_COUNT; retry++) {
-    return_code = config->bus.read(device, PINNACLE_REG_CAL_CONFIG1, &value, 1);
-    if (return_code < 0) {
-      LOG_ERR("failed to read CalConfig1 (%d)", return_code);
-      return return_code;
-    }
-
-    if ((value & 0x01) == 0)
-      break;
-    k_msleep(PINNACLE_CALIBRATION_POLL_MS);
-  }
-  if (retry == PINNACLE_CALIBRATION_RETRY_COUNT) {
-    LOG_ERR("calibration timed out");
-    return -ETIMEDOUT;
+  return_code = pinnacle_wait_for_calibration(device, true);
+  if (return_code < 0) {
+    LOG_ERR("recalibration did not complete (%d)", return_code);
+    return return_code;
   }
   return 0;
 }
@@ -745,14 +823,10 @@ static int pinnacle_init_gpio_callback(const struct device *device) {
   return 0;
 }
 
-static int pinnacle_zfilter_init(const struct device *device) {
+static int pinnacle_zfilter_hardware_init(const struct device *device) {
   const struct pinnacle_zfilter_config *config = device->config;
-  struct pinnacle_zfilter_data *data = device->data;
   int return_code;
   uint8_t firmware_info[2];
-
-  data->was_invalid = true;
-  data->bus_error = false;
 
   return_code =
       config->bus.read(device, PINNACLE_REG_FIRMWARE_ID, firmware_info, 2);
@@ -761,87 +835,116 @@ static int pinnacle_zfilter_init(const struct device *device) {
     return return_code;
   }
 
+  if (firmware_info[0] == 0x00 || firmware_info[0] == 0xFF) {
+    LOG_ERR("invalid firmware id 0x%02x", firmware_info[0]);
+    return -EIO;
+  }
   if (firmware_info[0] != PINNACLE_FIRMWARE_ID) {
-    LOG_ERR("unexpected firmware id 0x%02x", firmware_info[0]);
+    LOG_ERR("unsupported firmware id 0x%02x", firmware_info[0]);
     return -ENODEV;
   }
 
   LOG_DBG("firmware id: 0x%02x, version: 0x%02x", firmware_info[0],
           firmware_info[1]);
 
-  return_code = pinnacle_clear_status(device);
+  return_code = pinnacle_clear_status_sync(device);
   if (return_code < 0) {
     LOG_ERR("failed to clear status (%d)", return_code);
     return return_code;
   }
 
-  k_usleep(50);
   return_code = config->bus.write(device, PINNACLE_REG_SYS_CONFIG1,
                                   PINNACLE_SYS_CONFIG1_RESET);
   if (return_code < 0) {
-    LOG_ERR("failed to write SysConfig1 (%d)", return_code);
+    LOG_ERR("failed to write reset to SysConfig1 (%d)", return_code);
     return return_code;
   }
 
-  return_code = pinnacle_wait_for_calibration(device);
+  k_msleep(PINNACLE_RESET_DELAY_MS);
+
+  return_code = pinnacle_wait_for_calibration(device, false);
   if (return_code < 0) {
-    LOG_ERR("calibration did not complete (%d)", return_code);
+    LOG_ERR("calibration failed (%d)", return_code);
     return return_code;
   }
 
-  return_code = pinnacle_clear_status(device);
+  return_code = pinnacle_clear_status_sync(device);
   if (return_code < 0) {
     LOG_ERR("failed to clear status (%d)", return_code);
+    return return_code;
+  }
+
+  return_code = pinnacle_write_verified(device, PINNACLE_REG_FEED_CONFIG1, 0);
+  if (return_code < 0) {
+    LOG_ERR("failed to disable feed (%d)", return_code);
     return return_code;
   }
 
   return_code = pinnacle_set_sensitivity(device);
   if (return_code < 0) {
-    LOG_ERR("failed to set ADC sensitivity (%d)", return_code);
     return return_code;
   }
 
   return_code = pinnacle_tune_edge_sensitivity(device);
   if (return_code < 0) {
-    LOG_WRN("failed to tune edge sensitivity (%d)", return_code);
+    return return_code;
   }
 
   return_code = pinnacle_recalibrate(device);
   if (return_code < 0) {
-    LOG_ERR("failed to recalibrate (%d)", return_code);
     return return_code;
   }
 
-  return_code = pinnacle_clear_status(device);
+  return_code = pinnacle_clear_status_sync(device);
   if (return_code < 0) {
     LOG_ERR("failed to clear status (%d)", return_code);
     return return_code;
   }
 
-  return_code = config->bus.write(device, PINNACLE_REG_SYS_CONFIG1, 0);
+  return_code = pinnacle_write_verified(device, PINNACLE_REG_SYS_CONFIG1, 0);
   if (return_code < 0) {
     LOG_ERR("failed to write SysConfig1 (%d)", return_code);
     return return_code;
   }
 
-  return_code = config->bus.write(device, PINNACLE_REG_FEED_CONFIG2,
-                                  pinnacle_construct_feed_config2());
+  return_code = pinnacle_write_verified(
+      device, PINNACLE_REG_FEED_CONFIG2,
+      pinnacle_construct_feed_config2());
   if (return_code < 0) {
     LOG_ERR("failed to write FeedConfig2 (%d)", return_code);
     return return_code;
   }
 
-  return_code = config->bus.write(device, PINNACLE_REG_Z_IDLE, 1);
+  return_code = pinnacle_write_verified(device, PINNACLE_REG_Z_IDLE, 1);
   if (return_code < 0) {
     LOG_ERR("failed to write ZIdle (%d)", return_code);
     return return_code;
   }
 
-  return_code = config->bus.write(
+  return_code = pinnacle_write_verified(
       device, PINNACLE_REG_FEED_CONFIG1,
       pinnacle_construct_feed_config1(config->invert_x, config->invert_y));
   if (return_code < 0) {
     LOG_ERR("failed to write FeedConfig1 (%d)", return_code);
+    return return_code;
+  }
+
+  return 0;
+}
+
+static int pinnacle_zfilter_init(const struct device *device) {
+  struct pinnacle_zfilter_data *data = device->data;
+
+  data->was_invalid = true;
+  data->bus_error = false;
+
+  int return_code = pinnacle_zfilter_hardware_init(device);
+  if (return_code < 0 && return_code != -ENODEV) {
+    LOG_WRN("hardware init failed (%d), retrying", return_code);
+    k_msleep(PINNACLE_INIT_RETRY_DELAY_MS);
+    return_code = pinnacle_zfilter_hardware_init(device);
+  }
+  if (return_code < 0) {
     return return_code;
   }
 
