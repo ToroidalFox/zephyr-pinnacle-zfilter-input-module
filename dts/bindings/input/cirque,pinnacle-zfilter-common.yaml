@@ -39,3 +39,10 @@ properties:
     default: 3
     description: |
       y value will be divided by this value.
+
+  x-axis-z-min:
+    type: int
+    default: 5
+  y-axis-z-min:
+    type: int
+    default: 4

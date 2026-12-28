@@ -38,6 +38,9 @@ static inline uint8_t reg_access(const uint8_t flag, const uint8_t addr) {
 #define PINNACLE_REG_ERA_LOW_BYTE 0x1D
 #define PINNACLE_REG_ERA_CONTROL 0x1E
 
+#define PINNACLE_ERA_REG_X_AXIS_WIDE_Z_MIN 0x0149
+#define PINNACLE_ERA_REG_Y_AXIS_WIDE_Z_MIN 0x0168
+
 #define PINNACLE_FIRMWARE_ID 0x07
 
 // Status1 (register 0x02 data)
@@ -191,6 +194,9 @@ struct pinnacle_zfilter_config {
 
   k_thread_stack_t *work_q_stack;
   size_t work_q_stack_size;
+
+  uint8_t x_axis_z_min;
+  uint8_t y_axis_z_min;
 };
 
 struct axis {
@@ -473,7 +479,11 @@ static int pinnacle_zfilter_fetch_and_report(const struct device *device) {
   struct abs_touch touch = packet_to_abs_touch(packet);
   clamp_touch(device, &touch);
 
-  if (is_valid(&touch)) {
+  bool valid = is_valid(&touch);
+  LOG_DBG("raw x=%u y=%u z=%u valid=%d", (unsigned)touch.x,
+          (unsigned)touch.y, (unsigned)touch.z, valid);
+
+  if (valid) {
     if (data->was_invalid) { // touch just started
       data->x.init_raw = touch.x;
       data->x.prev = (touch.x - config->clamp_x_min) / config->x_div;
@@ -486,13 +496,16 @@ static int pinnacle_zfilter_fetch_and_report(const struct device *device) {
                                config->x_div, touch.x);
       int16_t y_now = axis_div(config->clamp_y_min, data->y.init_raw,
                                config->y_div, touch.y);
-      if (input_report_rel(device, INPUT_REL_X, x_now - data->x.prev, false,
-                           K_NO_WAIT) < 0) {
+      int16_t x_delta = x_now - data->x.prev;
+      int16_t y_delta = y_now - data->y.prev;
+      LOG_DBG("delta x=%d y=%d", x_delta, y_delta);
+      if (input_report_rel(device, INPUT_REL_X, x_delta, false, K_NO_WAIT) <
+          0) {
         return return_code < 0 ? return_code : 1;
       }
       data->x.prev = x_now;
-      if (input_report_rel(device, INPUT_REL_Y, y_now - data->y.prev, false,
-                           K_NO_WAIT) < 0) {
+      if (input_report_rel(device, INPUT_REL_Y, y_delta, false, K_NO_WAIT) <
+          0) {
         return return_code < 0 ? return_code : 1;
       }
       data->y.prev = y_now;
@@ -603,6 +616,50 @@ static int pinnacle_set_sensitivity(const struct device *device) {
     LOG_ERR("failed to clear status (%d)", return_code);
   }
   return return_code;
+}
+
+static int pinnacle_tune_edge_sensitivity(const struct device *device) {
+  const struct pinnacle_zfilter_config *config = device->config;
+  int return_code;
+  uint8_t value;
+
+  return_code = pinnacle_era_write(device, PINNACLE_ERA_REG_X_AXIS_WIDE_Z_MIN,
+                                   config->x_axis_z_min);
+  if (return_code < 0) {
+    LOG_WRN("failed to write X-axis WideZMin (%d)", return_code);
+    return return_code;
+  }
+
+  return_code =
+      pinnacle_era_read(device, PINNACLE_ERA_REG_X_AXIS_WIDE_Z_MIN, &value);
+  if (return_code < 0) {
+    LOG_WRN("failed to read X-axis WideZMin (%d)", return_code);
+    return return_code;
+  }
+  if (value != config->x_axis_z_min) {
+    LOG_WRN("X-axis WideZMin read back 0x%02x, expected 0x%02x", value,
+            config->x_axis_z_min);
+  }
+
+  return_code = pinnacle_era_write(device, PINNACLE_ERA_REG_Y_AXIS_WIDE_Z_MIN,
+                                   config->y_axis_z_min);
+  if (return_code < 0) {
+    LOG_WRN("failed to write Y-axis WideZMin (%d)", return_code);
+    return return_code;
+  }
+
+  return_code =
+      pinnacle_era_read(device, PINNACLE_ERA_REG_Y_AXIS_WIDE_Z_MIN, &value);
+  if (return_code < 0) {
+    LOG_WRN("failed to read Y-axis WideZMin (%d)", return_code);
+    return return_code;
+  }
+  if (value != config->y_axis_z_min) {
+    LOG_WRN("Y-axis WideZMin read back 0x%02x, expected 0x%02x", value,
+            config->y_axis_z_min);
+  }
+
+  return 0;
 }
 
 static int pinnacle_recalibrate(const struct device *device) {
@@ -744,6 +801,11 @@ static int pinnacle_zfilter_init(const struct device *device) {
     return return_code;
   }
 
+  return_code = pinnacle_tune_edge_sensitivity(device);
+  if (return_code < 0) {
+    LOG_WRN("failed to tune edge sensitivity (%d)", return_code);
+  }
+
   return_code = pinnacle_recalibrate(device);
   if (return_code < 0) {
     LOG_ERR("failed to recalibrate (%d)", return_code);
@@ -827,6 +889,8 @@ static int pinnacle_zfilter_init(const struct device *device) {
       .work_q_stack = pinnacle_zfilter_workq_stack_##n,                        \
       .work_q_stack_size =                                                     \
           K_THREAD_STACK_SIZEOF(pinnacle_zfilter_workq_stack_##n),             \
+      .x_axis_z_min = DT_INST_PROP(n, x_axis_z_min),                           \
+      .y_axis_z_min = DT_INST_PROP(n, y_axis_z_min),                           \
   };                                                                           \
   DEVICE_DT_INST_DEFINE(                                                       \
       n, pinnacle_zfilter_init, NULL, &pinnacle_zfilter_data_##n,              \
